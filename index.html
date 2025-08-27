@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AEDスタンプラリー</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css"/>
+<style>
+html, body {
+  margin:0; padding:0; height:100%; font-family:sans-serif;
+}
+#map { width:100%; height:100vh; }
+#show-hints {
+  position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+  z-index: 1000; background:#f03; color:white; padding:14px 24px;
+  border:none; border-radius:12px; font-size:18px; font-weight:bold;
+  cursor:pointer; box-shadow:0 4px 8px rgba(0,0,0,0.3);
+}
+#follow-toggle {
+  position: fixed; top: 15px; right: 15px; z-index: 1000;
+  background:#333; color:white; padding:10px 16px; border:none;
+  border-radius:8px; font-size:14px; cursor:pointer;
+  box-shadow:0 3px 6px rgba(0,0,0,0.3);
+}
+#hint-modal {
+  display:none; position:fixed; top:0; left:0; width:100%; height:100%;
+  background: rgba(0,0,0,0.6); z-index:1001; justify-content:center; align-items:center;
+}
+#hint-content {
+  background:white; width:90%; max-height:80%; overflow-y:auto;
+  border-radius:15px; padding:20px; position:relative;
+}
+#close-hints {
+  position:absolute; top:10px; right:10px; border:none; background:none;
+  font-size:20px; cursor:pointer;
+}
+#distance-list { list-style:none; padding:0; margin:0; }
+#distance-list li { padding:8px 0; border-bottom:1px solid #ccc; cursor:pointer; }
+.progress-container {
+  width:100%; background:#eee; border-radius:10px; overflow:hidden; margin-top:10px;
+}
+.progress-bar {
+  height:20px; width:0; background:#f03; text-align:center;
+  color:white; font-size:14px; transition:width 0.5s ease;
+}
+.aed-icon {
+  background:#f03; color:white; font-weight:bold;
+  text-align:center; line-height:32px; border-radius:50%;
+  width:32px; height:32px; font-size:14px;
+}
+.aed-icon-collected { background:green !important; }
+.glow { animation: glow 1s ease; }
+@keyframes glow {
+  0% {box-shadow:0 0 5px #0f0;}
+  50% {box-shadow:0 0 20px #0f0;}
+  100% {box-shadow:0 0 5px #0f0;}
+}
+/* 現在地アイコン（矢印付き） */
+.current-icon-wrapper {
+  width:40px; height:40px; position:relative;
+  transform: translate(-20px,-20px);
+}
+.current-icon-circle {
+  width:24px; height:24px; background:white; border:3px solid #00f;
+  border-radius:50%; position:absolute; top:8px; left:8px;
+}
+.current-icon-arrow {
+  width:0; height:0;
+  border-left:8px solid transparent;
+  border-right:8px solid transparent;
+  border-bottom:14px solid #00f;
+  position:absolute; top:-2px; left:12px;
+  transform-origin: 50% 16px; /* 回転中心 */
+}
+</style>
+</head>
+<body>
+
+<div id="map"></div>
+<button id="show-hints">ヒントを見る</button>
+<button id="follow-toggle">追従: OFF</button>
+
+<!-- ヒントモーダル -->
+<div id="hint-modal">
+  <div id="hint-content">
+    <button id="close-hints">×</button>
+    <h2>ヒントリスト</h2>
+    <div class="progress-container">
+      <div id="progress-bar" class="progress-bar">0%</div>
+    </div>
+    <ul id="distance-list"></ul>
+  </div>
+</div>
+
+<!-- 完了モーダル -->
+<div id="completion-modal" style="
+  display:none; position:fixed; top:0; left:0; width:100%; height:100%;
+  background: rgba(0,0,0,0.8); z-index:2000; justify-content:center; align-items:center; flex-direction:column; color:white; font-size:20px;">
+  <div style="background:#333; padding:20px; border-radius:10px; text-align:center;">
+    <p>🎉 おめでとう！すべてのAEDを発見しました。</p>
+    <p>スタート会場に戻ってみよう。</p>
+    <button id="return-start" style="margin-top:10px; padding:10px 20px; font-size:18px; border:none; background:#f03; color:white; border-radius:8px;">スタートへ戻る</button>
+  </div>
+</div>
+
+<script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+<script>
+// ✅ ローカルストレージ毎回リセット
+localStorage.clear();
+
+const aedLocations = [
+  {id: 1, hint: "駅の北口にあるAED", lat: 35.7013, lng: 139.4141},
+  {id: 2, hint: "駅の南口付近のAED", lat: 35.6988, lng: 139.4145},
+  {id: 3, hint: "市役所の建物内にあるAED", lat: 35.6960, lng: 139.4180},
+  {id: 4, hint: "商業施設内のAED", lat: 35.6982, lng: 139.4132},
+  {id: 5, hint: "公園西入口付近にあるAED", lat: 35.6940, lng: 139.4020}
+];
+
+let map = L.map('map').setView([35.6988, 139.4145], 16);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  attribution:'&copy; OpenStreetMap contributors'
+}).addTo(map);
+
+let currentMarker;
+let startLocation = [35.6988, 139.4145];
+let stampCount = 0;
+const maxDistance = 30;
+let followMode = false;
+
+// AEDマーカー
+aedLocations.forEach(loc => {
+  const saved = localStorage.getItem('stamp-' + loc.id) === 'true';
+  const iconHtml = `<div class="aed-icon ${saved ? 'aed-icon-collected' : ''}">AED</div>`;
+  const marker = L.marker([loc.lat, loc.lng], {
+    icon: L.divIcon({className:'', html: iconHtml, iconSize:[32,32], iconAnchor:[16,32]})
+  }).addTo(map);
+
+  const popup = L.popup().setContent(`
+    <b>${loc.hint}</b><br>
+    <button id="btn-${loc.id}" ${saved ? 'disabled' : ''}>${saved ? '取得済み' : 'スタンプ取得'}</button>
+  `);
+  marker.bindPopup(popup);
+});
+
+// 追従スイッチ
+document.getElementById('follow-toggle').addEventListener('click', () => {
+  followMode = !followMode;
+  document.getElementById('follow-toggle').innerText = followMode ? '追従: ON' : '追従: OFF';
+});
+
+// 現在地＆方位取得
+navigator.geolocation.watchPosition(pos => {
+  const lat = pos.coords.latitude;
+  const lng = pos.coords.longitude;
+  const heading = pos.coords.heading; // 方位（0〜360）
+
+  if(currentMarker) currentMarker.remove();
+
+  const iconHTML = `
+    <div class="current-icon-wrapper">
+      <div class="current-icon-circle"></div>
+      ${heading !== null ? `<div class="current-icon-arrow" style="transform:rotate(${heading}deg);"></div>` : ''}
+    </div>
+  `;
+
+  currentMarker = L.marker([lat,lng], {
+    icon:L.divIcon({className:'', html:iconHTML, iconSize:[40,40], iconAnchor:[20,20]})
+  }).addTo(map);
+
+  if(followMode) map.setView([lat,lng], map.getZoom());
+  updateDistances();
+}, err => console.error(err), {enableHighAccuracy:true});
+
+// 距離リスト更新
+function updateDistances() {
+  const list = document.getElementById('distance-list');
+  list.innerHTML = '';
+  if(!currentMarker) return;
+  const currentPos = currentMarker.getLatLng();
+  aedLocations.forEach(loc => {
+    const saved = localStorage.getItem('stamp-' + loc.id) === 'true';
+    const distance = Math.round(map.distance(currentPos, [loc.lat, loc.lng]));
+    const text = saved ? `${loc.hint}: 取得済み` : `${loc.hint}: ${distance} m`;
+    const li = document.createElement('li');
+    li.innerText = text;
+    li.addEventListener('click', () => {
+      map.setView([loc.lat, loc.lng], 18);
+      document.getElementById('hint-modal').style.display='none';
+    });
+    list.appendChild(li);
+
+    const btn = document.getElementById('btn-' + loc.id);
+    if(btn && !saved) {
+      btn.disabled = distance > maxDistance;
+      if(distance <= maxDistance) btn.onclick = () => collectStamp(loc.id, btn);
+    }
+  });
+}
+
+// スタンプ取得
+function collectStamp(id, button) {
+  const key = 'stamp-' + id;
+  if(localStorage.getItem(key) !== 'true') {
+    localStorage.setItem(key,'true');
+    stampCount++;
+    button.innerText = '取得済み';
+    button.disabled = true;
+    if (navigator.vibrate) navigator.vibrate([100,50,100]);
+
+    const loc = aedLocations.find(x=>x.id===id);
+    L.marker([loc.lat, loc.lng], {
+      icon: L.divIcon({className:'', html:'<div class="aed-icon aed-icon-collected glow">AED</div>', iconSize:[32,32], iconAnchor:[16,32]})
+    }).addTo(map);
+
+    updateProgress();
+    updateDistances();
+    if(stampCount === aedLocations.length) showCompletionModal();
+  }
+}
+
+// 進捗バー
+function updateProgress() {
+  const percent = Math.round((stampCount / aedLocations.length) * 100);
+  const bar = document.getElementById('progress-bar');
+  bar.style.width = percent + '%';
+  bar.innerText = `${stampCount} / ${aedLocations.length}`;
+}
+
+// モーダル
+document.getElementById('show-hints').addEventListener('click', () => {
+  document.getElementById('hint-modal').style.display = 'flex';
+});
+document.getElementById('close-hints').addEventListener('click', () => {
+  document.getElementById('hint-modal').style.display = 'none';
+});
+
+function showCompletionModal() {
+  document.getElementById('completion-modal').style.display = 'flex';
+}
+document.getElementById('return-start').addEventListener('click', () => {
+  document.getElementById('completion-modal').style.display = 'none';
+  map.setView(startLocation, 17);
+});
+
+updateProgress();
+</script>
+</body>
+</html>
